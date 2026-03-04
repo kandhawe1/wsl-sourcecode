@@ -71,8 +71,6 @@ std::vector<std::string> StringArrayToVector(const WSLAStringArray& array)
     return result;
 }
 
-// TODO: Determine when ports should be mapped and unmapped (at container creation, start, stop or delete).
-
 auto ValidatePortMappings(const WSLA_CONTAINER_OPTIONS& options)
 {
     THROW_HR_IF_MSG(
@@ -89,74 +87,69 @@ auto ValidatePortMappings(const WSLA_CONTAINER_OPTIONS& options)
     }
 }
 
-auto MapPorts(std::vector<WSLAPortMapping>& ports, WSLAVirtualMachine& vm)
+void UnmapPorts(std::vector<WSLAPortMapping>& ports, WSLAVirtualMachine& vm)
 {
-    // N.B. pointers are used so the vectors are still available if the errorCleanup is executed.
-    auto vmPorts = std::make_shared<std::set<uint16_t>>();
-
-    auto errorCleanup = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&ports, vmPorts = vmPorts, &vm]() {
-        if (!vmPorts->empty())
-        {
-            LOG_IF_FAILED(wil::ResultFromException([&]() { vm.ReleasePorts(*vmPorts); }));
-        }
-
-        for (const auto& e : ports)
-        {
-            if (e.MappedToHost)
-            {
-                try
-                {
-                    vm.UnmapPort(e.Family, e.HostPort, e.VmPort);
-                }
-                CATCH_LOG();
-            }
-        }
-    });
-
-    // Check if we need to allocate VM ports for bridge mode (VmPort == 0).
-    size_t portsToAllocate = std::count_if(ports.begin(), ports.end(), [](const auto& p) { return p.VmPort == 0; });
-
-    if (portsToAllocate > 0)
-    {
-        auto allocatedPorts = vm.AllocatePorts(static_cast<uint16_t>(portsToAllocate));
-        auto allocatedIt = allocatedPorts.begin();
-
-        for (auto& port : ports)
-        {
-            if (port.VmPort == 0)
-            {
-                WI_ASSERT(allocatedIt != allocatedPorts.end());
-                port.VmPort = *allocatedIt;
-                vmPorts->insert(*allocatedIt);
-                ++allocatedIt;
-            }
-        }
-    }
-
-    // In host mode, the VM ports are the same as the container ports. Ensure they are allocated.
-    for (const auto& port : ports)
-    {
-        // Only allocate a VM port if it hasn't already been allocated to that container.
-        // A user can allocate two different host ports to the same container port.
-        if (vmPorts->find(port.VmPort) == vmPorts->end())
-        {
-            THROW_WIN32_IF_MSG(ERROR_ALREADY_EXISTS, !vm.TryAllocatePort(port.VmPort), "Failed to allocate port: %u", port.VmPort);
-            vmPorts->insert(port.VmPort);
-        }
-    }
-
-    // Map Windows <-> VM ports.
     for (auto& e : ports)
     {
+        if (e.MappedToHost)
+        {
+            try
+            {
+                vm.UnmapPort(e.Family, e.HostPort, e.VmPort);
+                e.MappedToHost = false;
+            }
+            CATCH_LOG();
+        }
+    }
+}
+
+auto MapPorts(std::vector<WSLAPortMapping>& ports, WSLAVirtualMachine& vm)
+{
+    auto errorCleanup = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&ports, &vm]() { UnmapPorts(ports, vm); });
+
+    for (auto& e : ports)
+    {
+        WI_ASSERT(e.VmPort != 0);
+
         vm.MapPort(e.Family, e.HostPort, e.VmPort);
         e.MappedToHost = true;
     }
 
-    return std::make_pair(std::move(vmPorts), std::move(errorCleanup));
+    return errorCleanup;
+}
+
+void ReleaseVmPorts(std::set<uint16_t>& allocatedPorts, WSLAVirtualMachine& vm)
+{
+    if (!allocatedPorts.empty())
+    {
+        vm.ReleasePorts(allocatedPorts);
+        allocatedPorts.clear();
+    }
+}
+
+auto AllocateVmPorts(std::vector<WSLAPortMapping>& ports, std::set<uint16_t>& allocatedPorts, WSLAVirtualMachine& vm)
+{
+    auto errorCleanup = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&allocatedPorts, &vm]() { ReleaseVmPorts(allocatedPorts, vm); });
+
+    // Count ports that need VM port allocation (bridge mode ports have VmPort == 0).
+    auto portsToAllocate = static_cast<uint16_t>(std::ranges::count_if(ports, [](const auto& p) { return p.VmPort == 0; }));
+    if (portsToAllocate > 0)
+    {
+        allocatedPorts = vm.AllocatePorts(portsToAllocate);
+        auto it = allocatedPorts.begin();
+        for (auto& port : ports)
+        {
+            if (port.VmPort == 0)
+            {
+                port.VmPort = *it++;
+            }
+        }
+    }
+
+    return errorCleanup;
 }
 
 // Builds port mapping list from container options and returns the network mode string.
-// Note: For bridge mode, VM ports are set to 0 and will be allocated later by MapPorts().
 std::pair<std::vector<WSLAPortMapping>, std::string> ProcessPortMappings(const WSLA_CONTAINER_OPTIONS& options)
 {
     WSLA_CONTAINER_NETWORK_TYPE networkType = options.ContainerNetwork.ContainerNetworkType;
@@ -196,7 +189,8 @@ std::pair<std::vector<WSLAPortMapping>, std::string> ProcessPortMappings(const W
 
         if (networkType == WSLA_CONTAINER_NETWORK_BRIDGE)
         {
-            // In bridged mode, VM port will be allocated by MapPorts() - set to 0 as placeholder.
+            // Note: For bridge mode, VM ports are initially set to 0 and later allocated from the VM port pool
+            // at time via AllocateVmPorts().
             ports.push_back({port.HostPort, 0, port.ContainerPort, port.Family});
         }
         else if (networkType == WSLA_CONTAINER_NETWORK_HOST)
@@ -209,11 +203,15 @@ std::pair<std::vector<WSLAPortMapping>, std::string> ProcessPortMappings(const W
     return {std::move(ports), std::move(networkMode)};
 }
 
-void UnmountVolumes(const std::vector<WSLAVolumeMount>& volumes, WSLAVirtualMachine& parentVM)
+void UnmountVolumes(std::vector<WSLAVolumeMount>& volumes, WSLAVirtualMachine& parentVM)
 {
-    for (const auto& volume : volumes)
+    for (auto& volume : volumes)
     {
-        LOG_IF_FAILED(parentVM.UnmountWindowsFolder(volume.ParentVMPath.c_str()));
+        if (volume.Mounted)
+        {
+            LOG_IF_FAILED(parentVM.UnmountWindowsFolder(volume.ParentVMPath.c_str()));
+            volume.Mounted = false;
+        }
     }
 }
 
@@ -225,6 +223,7 @@ auto MountVolumes(std::vector<WSLAVolumeMount>& volumes, WSLAVirtualMachine& par
     {
         auto result = parentVM.MountWindowsFolder(volume.HostPath.c_str(), volume.ParentVMPath.c_str(), volume.ReadOnly);
         THROW_IF_FAILED_MSG(result, "Failed to mount %ls -> %hs", volume.HostPath.c_str(), volume.ParentVMPath.c_str());
+        volume.Mounted = true;
     }
 
     return std::move(errorCleanup);
@@ -247,6 +246,24 @@ WSLA_CONTAINER_STATE DockerStateToWSLAState(ContainerState state)
     default:
         return WSLA_CONTAINER_STATE::WslaContainerStateInvalid;
     }
+}
+
+WSLA_CONTAINER_NETWORK_TYPE DockerNetworkModeToWSLANetworkType(const std::string& mode)
+{
+    if (mode == "bridge")
+    {
+        return WSLA_CONTAINER_NETWORK_BRIDGE;
+    }
+    else if (mode == "host")
+    {
+        return WSLA_CONTAINER_NETWORK_HOST;
+    }
+    else if (mode == "none")
+    {
+        return WSLA_CONTAINER_NETWORK_NONE;
+    }
+
+    THROW_HR_MSG(E_INVALIDARG, "Invalid networking mode: %hs", mode.c_str());
 }
 
 std::string CleanContainerName(const std::string& name)
@@ -294,8 +311,10 @@ WSLAContainerImpl::WSLAContainerImpl(
     std::string&& Id,
     std::string&& Name,
     std::string&& Image,
+    WSLA_CONTAINER_NETWORK_TYPE NetworkMode,
     std::vector<WSLAVolumeMount>&& volumes,
     std::vector<WSLAPortMapping>&& ports,
+    std::set<uint16_t>&& allocatedVmPorts,
     std::map<std::string, std::string>&& labels,
     std::function<void(const WSLAContainerImpl*)>&& onDeleted,
     ContainerEventTracker& EventTracker,
@@ -309,8 +328,10 @@ WSLAContainerImpl::WSLAContainerImpl(
     m_name(std::move(Name)),
     m_image(std::move(Image)),
     m_id(std::move(Id)),
+    m_networkMode(NetworkMode),
     m_mountedVolumes(std::move(volumes)),
     m_mappedPorts(std::move(ports)),
+    m_allocatedVmPorts(std::move(allocatedVmPorts)),
     m_labels(std::move(labels)),
     m_comWrapper(wil::MakeOrThrow<WSLAContainer>(this, std::move(onDeleted))),
     m_dockerClient(DockerClient),
@@ -492,11 +513,17 @@ void WSLAContainerImpl::Start(WSLAContainerStartFlags Flags, LPCSTR DetachKeys)
 
     m_stoppedNotifiedEvent.ResetEvent();
 
+    auto volumeCleanup = MountVolumes(m_mountedVolumes, m_virtualMachine);
+    auto portCleanup = MapPorts(m_mappedPorts, m_virtualMachine);
+
     try
     {
         m_dockerClient.StartContainer(m_id, DetachKeys == nullptr ? std::nullopt : std::optional<std::string>(DetachKeys));
     }
     CATCH_AND_THROW_DOCKER_USER_ERROR("Failed to start container '%hs'", m_id.c_str());
+
+    portCleanup.release();
+    volumeCleanup.release();
 
     Transition(WslaContainerStateRunning);
     cleanup.release();
@@ -530,6 +557,9 @@ void WSLAContainerImpl::OnEvent(ContainerEvent event, std::optional<int> exitCod
         if (previousState == WslaContainerStateRunning)
         {
             Transition(WslaContainerStateExited);
+
+            ReleaseRuntimeResources();
+
             if (WI_IsFlagSet(m_containerFlags, WSLAContainerFlagsRm))
             {
                 DeleteExclusiveLockHeld();
@@ -589,6 +619,8 @@ void WSLAContainerImpl::Stop(WSLASignal Signal, LONG TimeoutSeconds)
     }
 
     Transition(WslaContainerStateExited);
+
+    ReleaseRuntimeResources();
 
     if (WI_IsFlagSet(m_containerFlags, WSLAContainerFlagsRm))
     {
@@ -969,6 +1001,9 @@ std::unique_ptr<WSLAContainerImpl> WSLAContainerImpl::Create(
     std::vector<WSLAVolumeMount> volumes;
     volumes.reserve(containerOptions.VolumesCount);
 
+    std::vector<std::string> binds;
+    binds.reserve(containerOptions.VolumesCount);
+
     if (containerOptions.VolumesCount > 0)
     {
         THROW_HR_IF_NULL_MSG(E_INVALIDARG, containerOptions.Volumes, "Volumes is null with VolumesCount=%lu", containerOptions.VolumesCount);
@@ -987,12 +1022,13 @@ std::unique_ptr<WSLAContainerImpl> WSLAContainerImpl::Create(
 
         volumes.push_back(WSLAVolumeMount{volume.HostPath, parentVMPath, volume.ContainerPath, static_cast<bool>(volume.ReadOnly)});
 
-        request.HostConfig.Mounts.emplace_back(common::docker_schema::Mount{
-            .Source = parentVMPath, .Target = volume.ContainerPath, .Type = "bind", .ReadOnly = static_cast<bool>(volume.ReadOnly)});
+        auto options = volume.ReadOnly ? "ro" : "rw";
+        auto bind = std::format("{}:{}:{}", parentVMPath, volume.ContainerPath, options);
+
+        binds.push_back(std::move(bind));
     }
 
-    // Mount volumes.
-    auto volumeErrorCleanup = MountVolumes(volumes, virtualMachine);
+    request.HostConfig.Binds = std::move(binds);
 
     // Process tmpfs mounts from container options.
     if (containerOptions.TmpfsCount > 0)
@@ -1013,7 +1049,9 @@ std::unique_ptr<WSLAContainerImpl> WSLAContainerImpl::Create(
     auto [ports, networkMode] = ProcessPortMappings(containerOptions);
     request.HostConfig.NetworkMode = networkMode;
 
-    auto [vmPorts, errorCleanup] = MapPorts(ports, virtualMachine);
+    // Allocate VM ports for any bridge-mode port mappings that need them.
+    std::set<uint16_t> allocatedVmPorts;
+    auto vmPortCleanup = AllocateVmPorts(ports, allocatedVmPorts, virtualMachine);
 
     for (const auto& e : ports)
     {
@@ -1066,8 +1104,10 @@ std::unique_ptr<WSLAContainerImpl> WSLAContainerImpl::Create(
         std::move(result.Id),
         std::move(containerOptions.Name == nullptr ? CleanContainerName(inspectData.Name) : std::string(containerOptions.Name)),
         std::move(std::string(containerOptions.Image)),
+        containerOptions.ContainerNetwork.ContainerNetworkType,
         std::move(volumes),
         std::move(ports),
+        std::move(allocatedVmPorts),
         std::move(labels),
         std::move(OnDeleted),
         EventTracker,
@@ -1077,8 +1117,7 @@ std::unique_ptr<WSLAContainerImpl> WSLAContainerImpl::Create(
         containerOptions.InitProcessOptions.Flags,
         containerOptions.Flags);
 
-    errorCleanup.release();
-    volumeErrorCleanup.release();
+    vmPortCleanup.release();
 
     return container;
 }
@@ -1107,10 +1146,31 @@ std::unique_ptr<WSLAContainerImpl> WSLAContainerImpl::Open(
     auto metadata = ParseContainerMetadata(metadataIt->second.c_str());
     labels.erase(metadataIt);
 
-    // TODO: Offload volume mounting and port mapping to the Start() method so that its still possible
-    // to open containers that are not running.
-    auto volumeErrorCleanup = MountVolumes(metadata.Volumes, virtualMachine);
-    auto [vmPorts, errorCleanup] = MapPorts(metadata.Ports, virtualMachine);
+    // Re-register recovered VM ports in the allocation pool to prevent conflicts.
+    // Only needed for containers that haven't stopped yet — stopped containers release their
+    // VM port allocations, so those ports are available for reuse.
+    std::set<uint16_t> allocatedVmPorts;
+    if (dockerContainer.State == ContainerState::Created)
+    {
+        for (const auto& port : metadata.Ports)
+        {
+            if (port.VmPort != 0)
+            {
+                if (virtualMachine.TryAllocatePort(port.VmPort))
+                {
+                    allocatedVmPorts.insert(port.VmPort);
+                }
+                else
+                {
+                    THROW_WIN32_MSG(ERROR_BUSY, "VM port %hu for container '%hs' is already in use", port.VmPort, name.c_str());
+                }
+            }
+        }
+    }
+
+    WI_ASSERT(dockerContainer.State != ContainerState::Running);
+
+    auto networkMode = DockerNetworkModeToWSLANetworkType(dockerContainer.HostConfig.NetworkMode);
 
     auto container = std::make_unique<WSLAContainerImpl>(
         wslaSession,
@@ -1118,8 +1178,10 @@ std::unique_ptr<WSLAContainerImpl> WSLAContainerImpl::Open(
         std::string(dockerContainer.Id),
         std::move(name),
         std::string(dockerContainer.Image),
+        networkMode,
         std::move(metadata.Volumes),
         std::move(metadata.Ports),
+        std::move(allocatedVmPorts),
         std::move(labels),
         std::move(OnDeleted),
         EventTracker,
@@ -1128,9 +1190,6 @@ std::unique_ptr<WSLAContainerImpl> WSLAContainerImpl::Open(
         DockerStateToWSLAState(dockerContainer.State),
         metadata.InitProcessFlags,
         metadata.Flags);
-
-    errorCleanup.release();
-    volumeErrorCleanup.release();
 
     return container;
 }
@@ -1235,42 +1294,35 @@ std::unique_ptr<RelayedProcessIO> WSLAContainerImpl::CreateRelayedProcessIO(wil:
     return std::make_unique<RelayedProcessIO>(std::move(fds));
 }
 
+__requires_exclusive_lock_held(m_lock) void WSLAContainerImpl::ReleaseRuntimeResources()
+{
+    WSL_LOG("ReleaseRuntimeResources", TraceLoggingValue(m_id.c_str(), "ID"));
+
+    // Release runtime resources (port relays, volume mounts) that were set up at Start().
+    UnmapPorts(m_mappedPorts, m_virtualMachine);
+    UnmountVolumes(m_mountedVolumes, m_virtualMachine);
+}
+
 __requires_exclusive_lock_held(m_lock) void WSLAContainerImpl::ReleaseResources()
 {
-    WSL_LOG("ReleaseContainerResources", TraceLoggingValue(m_id.c_str(), "ID"));
+    WSL_LOG("ReleaseResources", TraceLoggingValue(m_id.c_str(), "ID"));
+
+    ReleaseRuntimeResources();
+
+    // Release VM port allocations back to the pool.
+    ReleaseVmPorts(m_allocatedVmPorts, m_virtualMachine);
 
     // Disconnect the COM wrapper so no new RPC calls can reach this container.
+    DisconnectComWrapper();
+}
+
+__requires_exclusive_lock_held(m_lock) void WSLAContainerImpl::DisconnectComWrapper()
+{
     if (m_comWrapper)
     {
         m_comWrapper->Disconnect();
         m_comWrapper.Reset();
     }
-
-    // Unmount volumes.
-    UnmountVolumes(m_mountedVolumes, m_virtualMachine);
-    m_mountedVolumes.clear();
-
-    // Unmap and release ports.
-    std::set<uint16_t> allocatedGuestPorts;
-    for (const auto& e : m_mappedPorts)
-    {
-        WI_ASSERT(e.MappedToHost);
-
-        try
-        {
-            m_virtualMachine.UnmapPort(e.Family, e.HostPort, e.VmPort);
-        }
-        CATCH_LOG();
-
-        allocatedGuestPorts.insert(e.VmPort);
-    }
-
-    if (!allocatedGuestPorts.empty())
-    {
-        m_virtualMachine.ReleasePorts(allocatedGuestPorts);
-    }
-
-    m_mappedPorts.clear();
 }
 
 __requires_lock_held(m_lock) void WSLAContainerImpl::Transition(WSLA_CONTAINER_STATE State) noexcept

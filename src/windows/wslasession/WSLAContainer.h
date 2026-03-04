@@ -41,8 +41,10 @@ public:
         std::string&& Id,
         std::string&& Name,
         std::string&& Image,
+        WSLA_CONTAINER_NETWORK_TYPE NetworkMode,
         std::vector<WSLAVolumeMount>&& volumes,
         std::vector<WSLAPortMapping>&& ports,
+        std::set<uint16_t>&& allocatedVmPorts,
         std::map<std::string, std::string>&& labels,
         std::function<void(const WSLAContainerImpl*)>&& OnDeleted,
         ContainerEventTracker& EventTracker,
@@ -78,11 +80,6 @@ public:
 
     const std::string& ID() const noexcept;
 
-    // Called when the container stop event is observed so the
-    // implementation can update its internal state and notify
-    // any exec processes.
-    void OnStopped();
-
     // Returns the container flags used to decide whether to
     // auto-delete the container on stop.
     WSLAContainerFlags Flags() const noexcept
@@ -114,6 +111,8 @@ private:
     void OnEvent(ContainerEvent event, std::optional<int> exitCode);
     void WaitForContainerEvent();
     __requires_exclusive_lock_held(m_lock) void ReleaseResources();
+    __requires_exclusive_lock_held(m_lock) void ReleaseRuntimeResources();
+    __requires_exclusive_lock_held(m_lock) void DisconnectComWrapper();
     std::unique_ptr<RelayedProcessIO> CreateRelayedProcessIO(wil::unique_handle&& stream, WSLAProcessFlags flags);
 
     wsl::windows::common::wsla_schema::InspectContainer BuildInspectContainer(const wsl::windows::common::docker_schema::InspectContainer& dockerInspect) const;
@@ -134,7 +133,9 @@ private:
     WSLA_CONTAINER_STATE m_state = WslaContainerStateInvalid;
     WSLASession& m_wslaSession;
     WSLAVirtualMachine& m_virtualMachine;
+    WSLA_CONTAINER_NETWORK_TYPE m_networkMode;
     std::vector<WSLAPortMapping> m_mappedPorts;
+    std::set<uint16_t> m_allocatedVmPorts;
     std::vector<WSLAVolumeMount> m_mountedVolumes;
     std::map<std::string, std::string> m_labels;
     Microsoft::WRL::ComPtr<WSLAContainer> m_comWrapper;

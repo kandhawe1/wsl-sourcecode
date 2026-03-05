@@ -11,6 +11,8 @@ Abstract:
     This file contains the ContainerService implementation
 
 --*/
+
+#include <precomp.h>
 #include "ContainerService.h"
 #include "ConsoleService.h"
 #include "ImageService.h"
@@ -81,6 +83,21 @@ static wsl::windows::common::RunningWSLAContainer CreateInternal(
     WI_SetFlagIf(processFlags, WSLAProcessFlagsTty, options.TTY);
     wsl::windows::common::WSLAContainerLauncher containerLauncher(
         image, options.Name, options.Arguments, {}, WSLA_CONTAINER_NETWORK_HOST, processFlags);
+
+    // Set port options if provided
+    for (const auto& port : options.Ports)
+    {
+        auto portMapping = PublishPort::Parse(port);
+        auto containerPort = portMapping.ContainerPort();
+        for (auto i = 0; i < containerPort.Count(); ++i)
+        {
+            int family = portMapping.HostIP().has_value() && portMapping.HostIP()->IsIPv6() ? AF_INET6 : AF_INET;
+            auto currentContainerPort = containerPort.Start() + i;
+            auto currentHostPort = portMapping.HostPort().IsEphemeral() ? portMapping.HostPort().Start() : portMapping.HostPort().Start() + i;
+            containerLauncher.AddPort(currentHostPort, currentContainerPort, family);
+        }
+    }
+
     auto [result, runningContainer] = containerLauncher.CreateNoThrow(*session.Get());
     if (result == WSLA_E_IMAGE_NOT_FOUND)
     {

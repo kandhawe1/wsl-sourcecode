@@ -35,6 +35,7 @@ struct ContainerOptions
     bool Interactive = false;
     std::string Name;
     bool TTY = false;
+    std::vector<std::string> Volumes;
 };
 
 struct CreateContainerResult
@@ -63,5 +64,31 @@ struct ContainerInformation
     WSLA_CONTAINER_STATE State;
 
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_ONLY_SERIALIZE(ContainerInformation, Id, Name, Image, State);
+};
+
+struct VolumeMount
+{
+    std::string HostPath() const
+    {
+        return m_hostPath;
+    }
+    std::string ContainerPath() const
+    {
+        return m_containerPath;
+    }
+    std::string Mode() const
+    {
+        return m_mode;
+    }
+    constexpr bool IsReadOnly() const
+    {
+        return m_mode == "ro";
+    }
+    static VolumeMount Parse(const std::string& value);
+
+private:
+    std::string m_hostPath;
+    std::string m_containerPath;
+    std::string m_mode;
 };
 } // namespace wsl::windows::wslc::models
